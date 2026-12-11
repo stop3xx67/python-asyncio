@@ -1,6 +1,7 @@
 import asyncio
 import aiohttp
 import logging
+import htmlparser
 
 
 class AsyncCrawler():
@@ -25,6 +26,7 @@ class AsyncCrawler():
             )
 
         self.logging = logging.getLogger(__name__)
+        self.parser = htmlparser.HTMLParser()
 
 
     async def fetch_url(self, url: str) -> str:
@@ -63,9 +65,22 @@ class AsyncCrawler():
         await self.session.close()
 
 
+    async def fetch_and_parse(self, url: str) -> dict:
+        html = await self.fetch_url(url)
+        if html == "":
+            return {}
 
-    
+
+        parsed_information = await self.parser.parse_html(
+            html=html,
+            url=url
+            )
+
+        return parsed_information
+
+        
 
 
-    
+
+        
 

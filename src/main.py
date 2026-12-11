@@ -1,4 +1,5 @@
 from crawler import AsyncCrawler
+from htmlparser import HTMLParser
 import logging
 import asyncio
 import aiohttp
@@ -17,30 +18,32 @@ async def main():
 
     urls = [
         "https://example.com",
-        "https://httpbin.org/delay/1",
-        "https://httpbin.org/delay/2",
-        "https://httpbin.org/delay/3",
-        "https://httpbin.org/delay/4"
+        "https://www.python.org",
+        "https://books.toscrape.com",
+        "https://quotes.toscrape.com",
+        "https://httpbin.org/html"
     ]
 
-    start1 = time.perf_counter()
+    try:
+        results = await asyncio.gather(
+            *[crawler.fetch_and_parse(url) for url in urls]
+        )
 
-    for url in urls:
-        await crawler.fetch_url(url)
+        for res in results:
+            if not res:
+                continue
 
-    elapsed1 = time.perf_counter() - start1
-    print(f"Время выполнения для fetch_url: {elapsed1:.2f} секунд")
+            print('URL:', res['url'])
+            print('Title:', res['metadata'].get('title'))
+            print('Text_length', len(res['text']))
+            print('Links_count', len(res['links']))
+            print('Images_count', len(res['images']))
+            print('Text:', res['text'][:100])
+            print('-' * 100)
 
-    start2 = time.perf_counter()
+    finally:
+        await crawler.close()
 
-    await crawler.fetch_urls(urls)
-
-    elapsed2 = time.perf_counter() - start2
-    print(f"Время выполнения для fetch_urls: {elapsed2:.2f} секунд")
-
-    await crawler.close()
-
-    return elapsed1, elapsed2
 
 if __name__ == "__main__":
     asyncio.run(main())
