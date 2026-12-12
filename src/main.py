@@ -14,7 +14,7 @@ logging.basicConfig(
 
 
 async def main():
-    crawler = AsyncCrawler(max_concurrent=5)
+    crawler = AsyncCrawler(max_concurrent=5, max_depth=2)
 
     urls = [
         "https://example.com",
@@ -25,11 +25,15 @@ async def main():
     ]
 
     try:
-        results = await asyncio.gather(
-            *[crawler.fetch_and_parse(url) for url in urls]
+        results = await crawler.crawl(
+            start_urls=urls,
+            max_pages=30,
+            same_domain_only=True
         )
 
-        for res in results:
+        print(crawler.failed_urls)
+
+        for res in results.values():
             if not res:
                 continue
 
@@ -47,6 +51,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+    
 
 
 
