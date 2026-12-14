@@ -1,0 +1,15 @@
+{
+    "total": 5,
+    "errors_by_type": {
+        "TransientError": 4,
+        "PermanentError": 1
+    },
+    "successful_retries": 0,
+    "permanent_errors": [
+        "https://httpbin.org/status/404"
+    ],
+    "failed_urls": {
+        "https://httpbin.org/status/404": "Ошибка 404 при запросе https://httpbin.org/status/404",
+        "https://httpbin.org/status/503": "Ошибка 503 при запросе https://httpbin.org/status/503"
+    }
+}

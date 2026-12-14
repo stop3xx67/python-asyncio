@@ -1,34 +1,29 @@
 import asyncio
-import logging
+import json
 from crawler import AsyncCrawler
+import logging
 
 
 async def main():
     logging.basicConfig(level=logging.INFO)
 
-    crawler = AsyncCrawler(
-        max_concurrent=5,
-        requests_per_second=2.0,
-        respect_robots=True,
-        min_delay=0.5,
-        jitter=0.3,
-        user_agent="MyBot/1.0",
-        max_retries=3,
-        base_delay=1.0
-    )
+    crawler = AsyncCrawler(respect_robots=False)
 
-    try:
-        results = await crawler.crawl(
-            start_urls=["https://quotes.toscrape.com/"],
-            max_pages=10,
-            same_domain_only=True
-        )
+    urls = [
+        'https://httpbin.org/status/200',
+        'https://httpbin.org/status/503',
+        'https://httpbin.org/status/404'
+        ]
 
-        print(f"Собрано страниц: {len(results)}")
-        print(crawler.get_request_stats())
+    await crawler.fetch_urls(urls)
+    stats = crawler.get_error_stats()
 
-    finally:
-        await crawler.close()
+    print(stats)
+
+    with open("error_report.json", "w", encoding="utf-8") as f:
+        json.dump(stats, f, ensure_ascii=False, indent=4)
+
+    await crawler.close()
 
 
 if __name__ == "__main__":

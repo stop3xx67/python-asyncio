@@ -1,6 +1,7 @@
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 import logging
+from exceptions import ParseError
 
 
 
@@ -39,9 +40,8 @@ class HTMLParser():
     async def parse_html(self, html: str, url: str) -> dict:
         try:
             soup = BeautifulSoup(html, 'html.parser')
-        except:
-            logging.error(f"Error parsing HTML: {url}")
-            return None
+        except Exception as e:
+            raise ParseError(f"Error parsing HTML: {url}") from e
 
         links = self.error_safer(self.extract_links, soup, [], url)
         text = self.error_safer(self.extract_text, soup, "")
