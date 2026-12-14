@@ -1,49 +1,31 @@
-from crawler import AsyncCrawler
-from htmlparser import HTMLParser
-import logging
 import asyncio
-import aiohttp
-import time
-
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S'
-    )
+import logging
+from crawler import AsyncCrawler
 
 
 async def main():
-    crawler = AsyncCrawler(max_concurrent=5, max_depth=2)
+    logging.basicConfig(level=logging.INFO)
 
-    urls = [
-        "https://example.com",
-        "https://www.python.org",
-        "https://books.toscrape.com",
-        "https://quotes.toscrape.com",
-        "https://httpbin.org/html"
-    ]
+    crawler = AsyncCrawler(
+        max_concurrent=5,
+        requests_per_second=2.0,
+        respect_robots=True,
+        min_delay=0.5,
+        jitter=0.3,
+        user_agent="MyBot/1.0",
+        max_retries=3,
+        base_delay=1.0
+    )
 
     try:
         results = await crawler.crawl(
-            start_urls=urls,
-            max_pages=30,
+            start_urls=["https://quotes.toscrape.com/"],
+            max_pages=10,
             same_domain_only=True
         )
 
-        print(crawler.failed_urls)
-
-        for res in results.values():
-            if not res:
-                continue
-
-            print('URL:', res['url'])
-            print('Title:', res['metadata'].get('title'))
-            print('Text_length', len(res['text']))
-            print('Links_count', len(res['links']))
-            print('Images_count', len(res['images']))
-            print('Text:', res['text'][:100])
-            print('-' * 100)
+        print(f"Собрано страниц: {len(results)}")
+        print(crawler.get_request_stats())
 
     finally:
         await crawler.close()
@@ -51,7 +33,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
-
-
-

@@ -4,12 +4,26 @@ import logging
 from htmlparser import HTMLParser
 from semaphore_manager import SemaphoreManager
 from crawler_queue import CrawlerQueue
+from ratelimiter import RateLimiter
+from robot_parser import RobotsParser
 from urllib.parse import urlparse
 import time
 
 
 class AsyncCrawler():
-    def __init__(self, max_concurrent: int = 10, max_depth: int = 2):
+    def __init__(self,
+                 max_concurrent: int = 10,
+                 max_depth: int = 2,
+                 requests_per_second: float = 1.0,
+                 respect_robots: bool = True,
+                 min_delay: float = 0.0,
+                 max_retries: int = 3,
+                 base_delay: float = 1.0,
+                 jitter: float = 0.0,
+                 user_agent: str = "MyBot/1.0"
+                 ):
+
+        self.user_agent = user_agent
 
         self.timeout = aiohttp.ClientTimeout(
             total=20,
@@ -29,7 +43,14 @@ class AsyncCrawler():
 
         self.session = aiohttp.ClientSession(
             timeout=self.timeout,
-            connector=self.connector
+            connector=self.connector,
+            headers={'User-Agent': self.user_agent}
+            )
+
+        self.rate_limeter = RateLimiter(
+            requests_per_second=requests_per_second,
+            per_domain=True,
+            jitter=jitter
             )
 
         self.logging = logging.getLogger(__name__)
@@ -47,34 +68,81 @@ class AsyncCrawler():
 
         self.start_time = time.perf_counter()
 
+        self.robots_parser = RobotsParser(
+            user_agent=self.user_agent,
+            rate_limiter=self.rate_limeter
+        )
+        
+        self.respect_robots = respect_robots
+
+        self.min_delay = min_delay
+
+        self.max_retries = max_retries
+        self.base_delay = base_delay
+
+        self.total_requests = 0
+        self.blocked_urls = 0
+
+        self.last_request_time = None
+        self.total_request_delay = 0.0
+        self.delay_count = 0
+
 
     async def fetch_url(self, url: str) -> str:
-        await self.semaphore_manager.acquire(url)
+        delay = self.min_delay
 
-        try:
-            self.logging.info(f"Получение данных с {url}")
-            
-            async with self.session.get(url) as response:
+        if self.respect_robots:
+            res = await self.robots_parser.fetch_robots(url)
 
-                response.raise_for_status()
-                res = await response.text()
-                self.logging.info(f"Получено {response.status} с {url}")
-                return res
-                
-        except aiohttp.ClientResponseError as e:
-            self.logging.error(f"Ошибка при получении данных с {url}: {type(e).__name__}")
-            return ""
+            if not self.robots_parser.can_fetch(url, self.user_agent):
+                self.blocked_urls += 1
+                self.logging.warning(f"Blocked by robots.txt: {url}")
+                return ""
 
-        except asyncio.TimeoutError as e:
-            self.logging.error(f"Превышено время ожидания для {url}, {type(e).__name__}")
-            return ""
+            robots_delay = self.robots_parser.get_crawl_delay(url, self.user_agent)
 
-        except aiohttp.ClientError as e:
-            self.logging.error(f"Ошибка при получении данных с {url}: {type(e).__name__}")
-            return ""
+            delay = max(delay, robots_delay)
 
-        finally:
-            self.semaphore_manager.release(url)
+        for attempt in range(self.max_retries + 1):
+
+            await self.semaphore_manager.acquire(url)
+
+            try:
+                self.logging.info(f"Получение данных с {url}")
+
+                await self.rate_limeter.acquire(urlparse(url).hostname, delay)
+
+                current_time = time.perf_counter()
+
+                if self.last_request_time is not None:
+                    self.total_request_delay += current_time - self.last_request_time
+                    self.delay_count += 1
+
+                self.last_request_time = current_time
+                self.total_requests += 1
+
+                async with self.session.get(url) as response:
+
+                    if response.status == 200:
+                        return await response.text()
+
+                    elif response.status in (429, 500, 502, 503, 504):
+                        self.logging.warning(f"Временная ошибка: {response.status}")
+
+                    else:
+                        return ""
+                    
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                self.logging.warning(f"Ошибка запроса: {e}")
+
+            finally:
+                self.semaphore_manager.release(url)
+
+            if attempt < self.max_retries:
+                backoff_delay = self.base_delay * 2 ** attempt
+                await asyncio.sleep(backoff_delay)
+
+        return ""
             
 
     async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
@@ -212,3 +280,22 @@ class AsyncCrawler():
             f"Failed: {failed} | "
             f"Speed: {speed:.2f} pages/sec"
         )
+
+
+    def get_request_stats(self) -> dict:
+        elapsed = time.perf_counter() - self.start_time
+
+        return {
+            "total_requests": self.total_requests,
+
+            "requests_per_second": (
+                self.total_requests / elapsed if elapsed > 0 else 0
+            ),
+
+            "average_delay": (
+                self.total_request_delay / self.delay_count
+                if self.delay_count > 0 else 0
+            ),
+
+            "blocked_urls": self.blocked_urls
+        }
