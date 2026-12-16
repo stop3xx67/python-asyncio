@@ -2,6 +2,7 @@ import aiohttp
 import asyncio
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
+import logging
 
 
 class RobotsParser():
@@ -52,7 +53,12 @@ class RobotsParser():
                         robot_parser = RobotFileParser()
                         robot_parser.disallow_all  = True
 
-                        return self.cashed_robots[absolute_url] 
+                        logging.warning(
+                            f"Failed to fetch robots.txt: {absolute_url}, "
+                            f"status: {response.status}"
+                        )
+
+                        return {'parser': robot_parser}
 
                     
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:

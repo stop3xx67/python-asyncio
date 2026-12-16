@@ -10,6 +10,9 @@ from retry_strategy import RetryStrategy
 from urllib.parse import urlparse
 import time
 from exceptions import TransientError, PermanentError, NetworkError, ParseError
+from data_storage import CSVStorage, SQLiteStorage, JSONStorage, DataStorage
+from datetime import datetime, UTC
+
 
 
 class AsyncCrawler():
@@ -25,7 +28,8 @@ class AsyncCrawler():
                  backoff_factor: float = 2.0,
                  total: float = 20,
                  connect: float = 5,
-                 sock_read: float = 10
+                 sock_read: float = 10,
+                 storage: DataStorage = None
                  ):
 
         self.user_agent = user_agent
@@ -62,7 +66,7 @@ class AsyncCrawler():
             jitter=jitter
             )
 
-        self.retry_stategy = RetryStrategy(
+        self.retry_strategy = RetryStrategy(
             max_retries=max_retries,
             backoff_factor=backoff_factor
             )
@@ -99,27 +103,37 @@ class AsyncCrawler():
         self.delay_count = 0
 
         self.permanent_errors_urls = set()
+        self.storage = storage
 
 
-    async def fetch_url(self, url: str) -> str:
+    async def fetch_url(self, url: str, info: dict | None = None) -> str:
         delay = self.min_delay
 
         if self.respect_robots:
-            res = await self.robots_parser.fetch_robots(url)
+            await self.robots_parser.fetch_robots(url)
 
             if not self.robots_parser.can_fetch(url, self.user_agent):
                 self.blocked_urls += 1
                 self.logging.warning(f"Blocked by robots.txt: {url}")
                 return ""
 
-            robots_delay = self.robots_parser.get_crawl_delay(url, self.user_agent)
+            robots_delay = self.robots_parser.get_crawl_delay(
+                url, self.user_agent
+            )
 
             delay = max(delay, robots_delay)
 
         try:
-            result = await self.retry_stategy.execute_with_retry(self.fetch_ones, url, delay, pass_attempt=True)
+            result = await self.retry_strategy.execute_with_retry(
+                self.fetch_ones,
+                url,
+                delay,
+                pass_attempt=True,
+                info=info
+            )
+
             return result
-        
+
         except (TransientError, PermanentError, NetworkError) as e:
             if isinstance(e, PermanentError):
                 self.permanent_errors_urls.add(url)
@@ -140,11 +154,18 @@ class AsyncCrawler():
 
 
     async def close(self):
-        await self.session.close()
+        try:
+            await self.session.close()
+        finally:
+            if self.storage is not None:
+                await self.storage.close()
 
 
     async def fetch_and_parse(self, url: str) -> dict:
-        html = await self.fetch_url(url)
+        info = {}
+
+        html = await self.fetch_url(url, info)
+
         if html == "":
             return {}
 
@@ -152,14 +173,21 @@ class AsyncCrawler():
             parsed_information = await self.parser.parse_html(
                 html=html,
                 url=url
-                )
-            
+            )
+
         except ParseError as e:
             self.failed_urls[url] = str(e)
+
             errors = self.retry_strategy.errors_by_type
-            errors["ParseError"] = errors.get('ParseError', 0) + 1
+            errors["ParseError"] = errors.get("ParseError", 0) + 1
+
             self.logging.error(f"Error parsing url: {url} - {e}")
-            return {}   
+            return {}
+
+        if not parsed_information:
+            return {}
+
+        parsed_information.update(info)
 
         return parsed_information
 
@@ -223,6 +251,14 @@ class AsyncCrawler():
                         self.queue.mark_failed(url, error)
                         self.failed_urls[url] = error
                         continue
+
+                    if self.storage is not None:
+                        try:
+                            await self.storage.save(result)
+                        except Exception as e:
+                            self.logging.error(
+                                f"Ошибка сохранения {url}: {e}"
+                            )
 
                     for new_url in result['links']:
                         if same_domain_only and urlparse(new_url).hostname not in domains:
@@ -293,54 +329,69 @@ class AsyncCrawler():
         }
 
 
-    async def fetch_ones(self, url: str, delay: float = 0.0, attempt: int = 0) -> str:
+    async def fetch_ones(
+        self,
+        url: str,
+        delay: float = 0.0,
+        attempt: int = 0,
+        info: dict | None = None
+        ) -> str:
 
-        self.client_timeout = aiohttp.ClientTimeout(
+        client_timeout = aiohttp.ClientTimeout(
             total=self.total * (2 ** attempt),
             connect=self.connect * (2 ** attempt),
             sock_read=self.sock_read * (2 ** attempt)
-            )
+        )
 
         await self.semaphore_manager.acquire(url)
-        
+
         try:
             self.logging.info(f"Получение данных с {url}")
-        
-            await self.rate_limeter.acquire(urlparse(url).hostname, delay)
-        
+
+            await self.rate_limeter.acquire(
+                urlparse(url).hostname, delay
+            )
+
             current_time = time.perf_counter()
-        
+
             if self.last_request_time is not None:
                 self.total_request_delay += current_time - self.last_request_time
                 self.delay_count += 1
-        
+
             self.last_request_time = current_time
             self.total_requests += 1
-        
-            async with self.session.get(url, timeout=self.client_timeout) as response:
-        
+
+            async with self.session.get(
+                url, timeout=client_timeout
+            ) as response:
+
                 if response.status == 200:
-                    return await response.text()
-        
+                    html = await response.text()
+
+                    if info is not None:
+                        info.update({
+                            "status_code": response.status,
+                            "content_type": response.content_type,
+                            "crawled_at": datetime.now(UTC)
+                        })
+
+                    return html
+
                 elif response.status in (429, 500, 502, 503, 504):
-                    raise TransientError(f'Ошибка {response.status} при запросе {url}')
-        
+                    raise TransientError(
+                        f"Ошибка {response.status} при запросе {url}"
+                    )
+
                 else:
-                    raise PermanentError(f'Ошибка {response.status} при запросе {url}')
-                            
-        except (asyncio.TimeoutError) as e:
+                    raise PermanentError(
+                        f"Ошибка {response.status} при запросе {url}"
+                    )
+
+        except asyncio.TimeoutError as e:
             raise TransientError(str(e)) from e
 
-        except (aiohttp.ClientError) as e:
+        except aiohttp.ClientError as e:
             raise NetworkError(str(e)) from e
-        
+
         finally:
             self.semaphore_manager.release(url)
-
-
-    def get_error_stats(self):
-        result = self.retry_stategy.get_error_stats()
-        result['permanent_errors'] = list(self.permanent_errors_urls)
-        result['failed_urls'] = self.failed_urls
-
-        return result
