@@ -1,0 +1,22 @@
+{
+    "max_concurrent": 5,
+    "max_depth": 2,
+    "max_pages": 100,
+    "requests_per_second": 2.0,
+    "respect_robots": true,
+    "min_delay": 0.5,
+    "max_retries": 3,
+    "start_urls": [
+        "https://quotes.toscrape.com/"
+    ],
+    "same_domain_only": true,
+    "exclude_patterns": [
+        "/login"
+    ],
+    "include_patterns": [],
+    "storage": {
+        "type": "json",
+        "filename": "results.json"
+    },
+    "sitemap_url": null
+}

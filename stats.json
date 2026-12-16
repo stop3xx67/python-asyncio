@@ -1,0 +1,14 @@
+{
+    "total_pages": 5,
+    "successful": 5,
+    "failed": 0,
+    "blocked": 0,
+    "speed": 1.65,
+    "elapsed_time": 3.02,
+    "status_codes": {
+        "200": 5
+    },
+    "top_domains": {
+        "quotes.toscrape.com": 5
+    }
+}

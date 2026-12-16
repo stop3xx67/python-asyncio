@@ -12,6 +12,9 @@ import time
 from exceptions import TransientError, PermanentError, NetworkError, ParseError
 from data_storage import CSVStorage, SQLiteStorage, JSONStorage, DataStorage
 from datetime import datetime, UTC
+from sitemap_parser import SitemapParser
+from crawler_stats import CrawlerStats
+import json
 
 
 
@@ -71,6 +74,10 @@ class AsyncCrawler():
             backoff_factor=backoff_factor
             )
 
+        self.sitemap_parser = SitemapParser(
+            fetch_url=self.fetch_url
+            )
+
         self.logging = logging.getLogger(__name__)
         self.parser = HTMLParser()
         self.queue = CrawlerQueue()
@@ -104,6 +111,14 @@ class AsyncCrawler():
 
         self.permanent_errors_urls = set()
         self.storage = storage
+
+        self.stats = CrawlerStats(
+            failed_urls=self.failed_urls,
+            processed_urls=self.processed_urls,
+            start_time=self.start_time,
+            blocked_urls=self.blocked_urls
+        )
+
 
 
     async def fetch_url(self, url: str, info: dict | None = None) -> str:
@@ -234,7 +249,29 @@ class AsyncCrawler():
             if not batch:
                 break
 
-            parsed_information = await asyncio.gather(*[self.fetch_and_parse(url) for url in batch], return_exceptions=True)
+            tasks = [
+                asyncio.create_task(self.fetch_and_parse(url))
+                for url in batch
+            ]
+
+            pending = set(tasks)
+
+            while pending:
+                self.log_progress(
+                    self.start_time,
+                    max_pages,
+                    active_tasks=len(pending)
+                )
+
+                _, pending = await asyncio.wait(
+                    pending,
+                    timeout=1
+                )
+
+            parsed_information = await asyncio.gather(
+                *tasks,
+                return_exceptions=True
+            )
 
             for url, result in zip(batch, parsed_information):
                 try:
@@ -283,30 +320,56 @@ class AsyncCrawler():
 
                     self.queue.mark_processed(url)
                     self.processed_urls[url] = result
+
+                    self.stats.record_domain(url)
                         
                 except Exception as e:
                     self.queue.mark_failed(url, e)
                     self.failed_urls[url] = e
                     continue
 
-            self.log_progress(self.start_time)
+            self.log_progress(self.start_time, max_pages=max_pages)
 
         return self.processed_urls
 
 
-    def log_progress(self, start_time: float) -> None:
+    def log_progress(
+        self,
+        start_time: float,
+        max_pages: int,
+        active_tasks: int = 0
+        ) -> None:
+
         processed = len(self.processed_urls)
-        queued = self.queue.get_stats()['queued']
         failed = len(self.failed_urls)
+        queued = self.queue.get_stats()["queued"]
+
+        completed = len(self.visited_urls) - active_tasks
 
         elapsed = time.perf_counter() - start_time
-        speed = processed / elapsed if elapsed > 0 else 0
+
+        speed = completed / elapsed if elapsed > 0 else 0
+
+        progress = (
+            completed / max_pages * 100
+            if max_pages > 0 else 0
+        )
+
+        remaining_pages = max(max_pages - completed, 0)
+
+        eta = (
+            f"{remaining_pages / speed:.1f} сек."
+            if speed > 0 else "Вычисляется..."
+        )
 
         self.logging.info(
-            f"Processed: {processed} | "
-            f"Queued: {queued} | "
-            f"Failed: {failed} | "
-            f"Speed: {speed:.2f} pages/sec"
+            f"Прогресс: {completed}/{max_pages} ({progress:.1f}%) | "
+            f"Успешно: {processed} | "
+            f"Ошибок: {failed} | "
+            f"В очереди: {queued} | "
+            f"Скорость: {speed:.2f} стр/сек | "
+            f"Осталось: {eta} | "
+            f"Активных задач: {active_tasks}"
         )
 
 
@@ -365,6 +428,8 @@ class AsyncCrawler():
                 url, timeout=client_timeout
             ) as response:
 
+                self.stats.record_status(response.status)
+
                 if response.status == 200:
                     html = await response.text()
 
@@ -395,3 +460,261 @@ class AsyncCrawler():
 
         finally:
             self.semaphore_manager.release(url)
+
+
+    def get_stats(self) -> dict:
+        self.stats.blocked_urls = self.blocked_urls
+        return self.stats.get_stats()
+
+
+    def export_to_json(self, filename: str):
+        stats = self.get_stats()
+        with open(filename, 'w', encoding='utf-8') as f:
+            json.dump(stats, f, ensure_ascii=False, indent=4)
+
+
+    def export_to_html_report(self, filename: str) -> None:
+        from html import escape
+
+        stats = self.get_stats()
+
+        total = max(stats["total_pages"], 1)
+        total_responses = max(sum(stats["status_codes"].values()), 1)
+
+        status_rows = ""
+        domain_rows = ""
+
+        for status, count in stats["status_codes"].items():
+            status_rows += f"""
+                <tr>
+                    <td>{status}</td>
+                    <td>{count}</td>
+                    <td><progress value="{count}" max="{total_responses}"></progress></td>
+                </tr>
+            """
+
+        for domain, count in stats["top_domains"].items():
+            domain_rows += f"""
+                <tr>
+                    <td>{escape(domain)}</td>
+                    <td>{count}</td>
+                    <td><progress value="{count}" max="{total}"></progress></td>
+                </tr>
+            """
+
+        html = f"""
+        <!DOCTYPE html>
+        <html lang="ru">
+        <head>
+            <meta charset="UTF-8">
+            <title>Отчёт AsyncCrawler</title>
+
+            <style>
+                body {{
+                    font-family: Arial, sans-serif;
+                    background: #f4f6f9;
+                    color: #333;
+                    max-width: 900px;
+                    margin: 40px auto;
+                    padding: 20px;
+                }}
+
+                table {{
+                    width: 100%;
+                    border-collapse: collapse;
+                    background: white;
+                    margin-bottom: 30px;
+                }}
+
+                th, td {{
+                    padding: 12px;
+                    border: 1px solid #ddd;
+                    text-align: left;
+                }}
+
+                th {{
+                    background: #2563eb;
+                    color: white;
+                }}
+
+                progress {{
+                    width: 100%;
+                    height: 20px;
+                }}
+
+                .success {{
+                    accent-color: green;
+                }}
+
+                .failed {{
+                    accent-color: red;
+                }}
+            </style>
+        </head>
+
+        <body>
+            <h1>Отчёт AsyncCrawler</h1>
+
+            <h2>Общая статистика</h2>
+
+            <table>
+                <tr>
+                    <th>Показатель</th>
+                    <th>Значение</th>
+                </tr>
+                <tr>
+                    <td>Всего страниц</td>
+                    <td>{stats['total_pages']}</td>
+                </tr>
+                <tr>
+                    <td>Успешно обработано</td>
+                    <td>{stats['successful']}</td>
+                </tr>
+                <tr>
+                    <td>Ошибок</td>
+                    <td>{stats['failed']}</td>
+                </tr>
+                <tr>
+                    <td>Заблокировано</td>
+                    <td>{stats['blocked']}</td>
+                </tr>
+                <tr>
+                    <td>Средняя скорость</td>
+                    <td>{stats['speed']} стр/сек</td>
+                </tr>
+                <tr>
+                    <td>Время работы</td>
+                    <td>{stats['elapsed_time']} сек.</td>
+                </tr>
+            </table>
+
+            <h2>Результаты обработки</h2>
+
+            <p>Успешные страницы — {stats['successful']}</p>
+            <progress class="success"
+                    value="{stats['successful']}"
+                    max="{total}">
+            </progress>
+
+            <p>Неудачные страницы — {stats['failed']}</p>
+            <progress class="failed"
+                    value="{stats['failed']}"
+                    max="{total}">
+            </progress>
+
+            <h2>Распределение HTTP-статусов</h2>
+
+            <table>
+                <tr>
+                    <th>HTTP-статус</th>
+                    <th>Количество</th>
+                    <th>Распределение</th>
+                </tr>
+                {status_rows}
+            </table>
+
+            <h2>Топ доменов</h2>
+
+            <table>
+                <tr>
+                    <th>Домен</th>
+                    <th>Количество страниц</th>
+                    <th>Распределение</th>
+                </tr>
+                {domain_rows}
+            </table>
+        </body>
+        </html>
+        """
+
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(html)
+
+
+
+
+class AdvancedCrawler(AsyncCrawler):
+
+    @classmethod
+    def from_config(cls, file_name: str):
+        with open(file_name, "r", encoding="utf-8") as f:
+            config = json.load(f)
+
+        storage_config = config.get("storage")
+        storage = None
+
+        if storage_config:
+            storage_type = storage_config["type"]
+            filename = storage_config["filename"]
+
+            if storage_type == "json":
+                storage = JSONStorage(filename)
+
+            elif storage_type == "sqlite":
+                storage = SQLiteStorage(filename)
+
+            elif storage_type == "csv":
+                storage = CSVStorage(filename)
+
+            else:
+                raise ValueError("Неправильный тип хранилища")
+
+        crawler = cls(
+            max_concurrent=config.get("max_concurrent", 10),
+            max_depth=config.get("max_depth", 2),
+            requests_per_second=config.get("requests_per_second", 1.0),
+            respect_robots=config.get("respect_robots", True),
+            min_delay=config.get("min_delay", 0.0),
+            max_retries=config.get("max_retries", 3),
+            storage=storage
+        )
+
+        crawler.start_urls = config.get("start_urls", [])
+        crawler.sitemap_url = config.get("sitemap_url")
+        crawler.max_pages = config.get("max_pages", 100)
+        crawler.same_domain_only = config.get("same_domain_only", False)
+        crawler.exclude_patterns = config.get("exclude_patterns", [])
+        crawler.include_patterns = config.get("include_patterns", [])
+
+        return crawler
+
+    async def crawl(self) -> dict:
+        if isinstance(self.storage, SQLiteStorage):
+            if getattr(self.storage, "connection", None) is None:
+                await self.storage.init_db()
+
+        start_urls = self.start_urls.copy()
+
+        if self.sitemap_url:
+            self.logging.info(f"Загрузка sitemap: {self.sitemap_url}")
+
+            sitemap_urls = await self.sitemap_parser.fetch_sitemap(
+                self.sitemap_url
+            )
+
+            self.logging.info(
+                f"Найдено ссылок в sitemap: {len(sitemap_urls)}"
+            )
+
+            if self.same_domain_only:
+                domains = {
+                    urlparse(url).hostname
+                    for url in (start_urls or [self.sitemap_url])
+                }
+
+                sitemap_urls = [
+                    url for url in sitemap_urls
+                    if urlparse(url).hostname in domains
+                ]
+
+            start_urls.extend(sitemap_urls)
+
+        start_urls = list(dict.fromkeys(start_urls))
+
+        return await super().crawl(
+            start_urls=start_urls,
+            max_pages=self.max_pages,
+            same_domain_only=self.same_domain_only,
+            exclude_patterns=self.exclude_patterns,
+            include_patterns=self.include_patterns
+        )
